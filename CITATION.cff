@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use this software or its results, please cite it as below."
+title: "DiLoCo for LoRA fine-tuning: code and results for 'When Does Outer Momentum Help Low-Communication LoRA Fine-Tuning?'"
+authors:
+  - family-names: Gyakobo
+    given-names: Andrew
+    affiliation: Independent Researcher
+version: 1.0.0
+date-released: 2026-11-26
+license: MIT
+repository-code: "https://github.com/Gyakobo/diloco-lora"
+keywords: [DiLoCo, LoRA, federated learning, communication-efficient training, momentum, fine-tuning]

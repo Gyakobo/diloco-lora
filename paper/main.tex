@@ -1,0 +1,417 @@
+\documentclass{ieeeaccess}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\Bbar}{\bar{B}}
+\newcommand{\Abar}{\bar{A}}
+
+\begin{document}
+\history{Date of publication xxxx 00, 0000, date of current version xxxx 00, 0000.}
+\doi{10.1109/ACCESS.2017.DOI}
+
+\title{When Does Outer Momentum Help Low-Communication LoRA Fine-Tuning? An Empirical Study of DiLoCo with Low-Rank Adapters}
+
+\author{\uppercase{Andrew Gyakobo}\authorrefmark{1}}
+\address[1]{Independent Researcher, Voorhees, NJ 08043, USA}
+
+\tfootnote{This work received no external funding.}
+
+\markboth
+{Gyakobo: When Does Outer Momentum Help Low-Communication LoRA Fine-Tuning?}
+{Gyakobo: When Does Outer Momentum Help Low-Communication LoRA Fine-Tuning?}
+
+\corresp{Corresponding author: Andrew Gyakobo (e-mail: andygyakobo@gmail.com).}
+
+\begin{abstract}
+Distributed Low-Communication (DiLoCo) training runs several workers that synchronize only every $H$ local steps  and applies their averaged update with an outer Nesterov-momentum optimizer, which is central to its success in pre-training. Federated fine-tuning with low-rank adaptation (LoRA) instead uses plain averaging and focuses on another problem: averaging the two LoRA factors separately is inexact. Using GPT-2 (124M) and SmolLM2-360M on instruction tuning (Dolly-15k) and text classification (AG News) with independent and identically distributed (i.i.d.) and non-i.i.d. worker data, we compare four aggregation rules (factor averaging, Federated Freeze-$A$ LoRA (FFA-LoRA), the exact FedEx-LoRA, and an exact dense merge) under plain averaging and under DiLoCo's Nesterov outer step, in 418 runs with early stopping and held-out test sets. Outer momentum is not a universal improvement. At the commonly used setting of 50 local steps, it helps the two rules that discard optimization state every round (FFA-LoRA and the dense merge; significant in 7 of 8 comparisons) and leaves factor averaging and FedEx-LoRA unchanged. Its effect depends on each round's progress: it helps when workers synchronize often, use a low rank or are numerous, and hurts when they synchronize rarely or use a high rank. With 10 local steps, factor averaging with Nesterov matches every-step data-parallel training on Dolly-15k while communicating ten times less. Exactness of the aggregation does not matter in our setting, although the factor-averaging error reaches 32\% of the update under strong label skew. On the larger model the effect vanishes. All code and results are public.
+\end{abstract}
+
+\begin{keywords}
+Communication-efficient training, distributed training, DiLoCo, federated learning, large language models, low-rank adaptation (LoRA), momentum, parameter-efficient fine-tuning.
+\end{keywords}
+
+\titlepgskip=-21pt
+
+\maketitle
+
+%=====================================================================
+\section{Introduction}
+\label{sec:intro}
+%=====================================================================
+\PARstart{T}{raining} or adapting a language model on several machines usually requires exchanging gradients at every optimization step. When the machines are connected by a slow link (for example, machines at different sites, consumer hardware, or clients that cannot share their data), this communication dominates the cost. Two lines of work reduce it in different ways.
+
+The first reduces how \emph{often} workers communicate. Local stochastic gradient descent (SGD)~\cite{stich2019localsgd,lin2020localsgd} and federated averaging (FedAvg)~\cite{mcmahan2017fedavg} let each worker take many local steps before the models are averaged. Distributed Low-Communication training (DiLoCo)~\cite{douillard2023diloco} applies this idea to language-model pre-training and adds a second, \emph{outer} optimizer: the averaged change of the workers is treated as a pseudo-gradient and applied with SGD and Nesterov momentum~\cite{nesterov1983,sutskever2013momentum}. With $H{=}500$ local steps DiLoCo matches fully synchronous training while communicating hundreds of times less, and the outer Nesterov step is one of its most important ingredients~\cite{douillard2023diloco,jaghouar2024opendiloco,charles2025scaling}.
+
+The second line reduces how \emph{much} is communicated. Low-rank adaptation (LoRA)~\cite{hu2022lora} freezes a pre-trained model and trains a pair of small matrices $B A$ per layer, so only the adapters need to be exchanged. Federated LoRA methods have converged on one central problem: averaging the factors separately is inexact, since $\tfrac1k\sum_i B_i \cdot \tfrac1k\sum_i A_i \neq \tfrac1k \sum_i B_i A_i$. Federated Freeze-$A$ LoRA (FFA-LoRA)~\cite{sun2024ffalora} freezes $A$ so that averaging becomes exact; FedEx-LoRA~\cite{singhal2025fedex}, which performs exact aggregation, folds the residual into the frozen weights; the methods FedSA-LoRA~\cite{guo2025fedsa}, FLoRA-NA~\cite{nguyen2025florana} and FedMomentum~\cite{yan2026fedmomentum} propose further corrections. Almost all of these methods apply the aggregated adapters with plain averaging.
+
+The two lines meet when LoRA fine-tuning is run with DiLoCo, yet it is not known whether DiLoCo's outer momentum carries over. There are reasons to doubt it. Fine-tuning starts from a good model and has far less data than pre-training, so a faster outer optimizer may simply reach over-fitting sooner; a recent study found that DiLoCo hurt downstream scores after supervised fine-tuning~\cite{acker2025nanochat}, and in a personalized federated-LoRA benchmark (pFedGPT) the baselines FedAvgM and FedAdam, which add server-side momentum and a server-side Adam optimizer to FedAvg, scored below plain averaging~\cite{shen2025pfedgpt}. Conversely, the inexactness of factor averaging might interact with momentum, which accumulates the (inexact) aggregated updates over rounds.
+
+This paper asks: \emph{when does DiLoCo's outer momentum help LoRA fine-tuning, and does the answer depend on whether the adapters are aggregated exactly?} We answer it with a controlled study on a single consumer graphics processing unit (GPU). Our contributions are:
+\begin{itemize}
+\item A systematic comparison of four LoRA aggregation rules, namely factor averaging as in Federated Instruction Tuning (FedIT~\cite{zhang2024fedit}), FFA-LoRA, FedEx-LoRA, and an exact dense merge, each under plain averaging and under DiLoCo's Nesterov outer step, on two tasks, independent and identically distributed (i.i.d.) and non-i.i.d.\ data, and two model sizes (418 runs, three seeds for the main comparison).
+\item Evidence that the benefit of outer momentum is \emph{not} universal but follows a single pattern: it helps when each communication round makes little progress (short synchronization interval, low rank, many workers, or a rule that discards optimizer state) and hurts when rounds already make large steps. At $H{=}50$, momentum significantly helps FFA-LoRA and the dense merge in 7 of 8 comparisons and does nothing for factor averaging or FedEx-LoRA.
+\item A negative result on exactness: exact and inexact factor aggregation differ by less than their seed-to-seed variation in all settings, although the measured factor-averaging error grows from 3\% to 32\% of the round's update with the synchronization interval and with data heterogeneity.
+\item A protocol finding with practical consequences: momentum accelerates over-fitting in fine-tuning, so DiLoCo-style methods must be compared with early stopping, not by final loss.
+\item Communication results: factor averaging with Nesterov at $H{=}10$ matches every-step data-parallel LoRA on Dolly-15k with $10\times$ less communication, and the dense merge's expensive downlink can be cut $9\times$ by a rank-64 truncation without loss.
+\end{itemize}
+All code, configurations, per-run logs and the scripts that generate every table and figure are publicly available (Section~\ref{sec:availability}).
+
+%=====================================================================
+\section{Related Work}
+\label{sec:related}
+%=====================================================================
+\subsection{Low-communication training and outer optimizers}
+Local SGD~\cite{stich2019localsgd,lin2020localsgd} and FedAvg~\cite{mcmahan2017fedavg} average models after several local steps. Treating the averaged model change as a pseudo-gradient and applying a server-side optimizer generalizes FedAvg: FedAvgM adds server momentum~\cite{hsu2019fedavgm}, adaptive federated optimization (FedOpt) adds adaptive server optimizers~\cite{reddi2021fedopt}, and slow momentum (SlowMo) applies momentum after local steps of a base optimizer~\cite{wang2020slowmo}. DiLoCo~\cite{douillard2023diloco} combines inner steps of AdamW (Adam with decoupled weight decay)~\cite{loshchilov2019adamw} with a Nesterov outer step for language-model pre-training; OpenDiLoCo reproduced it at larger scale~\cite{jaghouar2024opendiloco}, Streaming DiLoCo reduced its peak bandwidth~\cite{douillard2025streaming}, and scaling-law studies found it robust across model sizes~\cite{charles2025scaling}. These works target pre-training of all parameters. For fine-tuning, Acker et al.~\cite{acker2025nanochat} found that DiLoCo pre-training followed by supervised fine-tuning gave worse downstream scores than data-parallel training. To our knowledge, the outer optimizer has not been studied for LoRA fine-tuning.
+
+\subsection{Aggregating LoRA adapters}
+FedIT~\cite{zhang2024fedit} fine-tunes with LoRA under federated averaging of both factors, which is inexact because the product of averages differs from the average of products. FFA-LoRA~\cite{sun2024ffalora} keeps $A$ fixed at its random initialization so that averaging $B$ is exact and communication is halved. FedSA-LoRA~\cite{guo2025fedsa}, which selectively aggregates the factors, shares only $A$ and keeps $B$ local for personalization. FedEx-LoRA~\cite{singhal2025fedex} averages both factors and adds the residual $\tfrac1k\sum_i B_iA_i - \Bbar\Abar$ to the frozen weight, making aggregation exact at the cost of a dense downlink. FLoRA-NA~\cite{nguyen2025florana} and FedMomentum~\cite{yan2026fedmomentum} approximate the exact average with low-rank structure. Server optimizers appear in this literature mainly as baselines; in the benchmarks of pFedGPT, FedAvgM and FedAdam underperformed FedAvg~\cite{shen2025pfedgpt}. Our study is complementary: we hold the inner training fixed and vary the outer optimizer and the exactness of aggregation jointly, in the many-local-step regime of DiLoCo.
+
+%=====================================================================
+\section{Method}
+\label{sec:method}
+%=====================================================================
+\subsection{DiLoCo}
+Let $\theta^{(t)}$ be the global parameters after round $t$. Each of $k$ workers copies $\theta^{(t-1)}$, runs $H$ steps of its inner optimizer (AdamW, whose state each worker keeps across rounds) on its own data, and returns $\theta_i^{(t)}$. The server forms the pseudo-gradient
+\begin{equation}
+\Delta^{(t)} = \theta^{(t-1)} - \frac1k\sum_{i=1}^{k}\theta_i^{(t)}
+\end{equation}
+and applies the outer optimizer. With Nesterov momentum $\mu$ and outer learning rate $\eta$,
+\begin{equation}
+m^{(t)} = \mu\, m^{(t-1)} + \Delta^{(t)}, \qquad
+\theta^{(t)} = \theta^{(t-1)} - \eta\,\bigl(\Delta^{(t)} + \mu\, m^{(t)}\bigr).
+\end{equation}
+Plain averaging (FedAvg) is the special case $\eta{=}1$, $\mu{=}0$. DiLoCo uses $\mu{=}0.9$ and $\eta{=}0.7$~\cite{douillard2023diloco}.
+
+\subsection{LoRA}
+LoRA~\cite{hu2022lora} replaces a frozen weight $W \in \mathbb{R}^{d_\text{out}\times d_\text{in}}$ by $W + s\,BA$ with $A \in \mathbb{R}^{r\times d_\text{in}}$, $B \in \mathbb{R}^{d_\text{out}\times r}$, scale $s = \alpha/r$, $A$ initialized randomly and $B{=}0$. Only $A$ and $B$ are trained.
+
+\subsection{Aggregation rules}
+We compare four rules (Table~\ref{tab:comm}). In each, the outer optimizer above is applied to the quantity that the rule synchronizes.
+\begin{itemize}
+\item \textbf{Factor averaging (FedIT).} The pseudo-gradient is formed separately for $A$ and $B$; the outer step is applied to both. The implied weight update is $s\,\Bbar\Abar$ rather than the exact $\tfrac1k\sum_i s B_iA_i$.
+\item \textbf{FFA-LoRA.} $A$ is frozen at a shared random initialization and only $B$ is trained and synchronized. Because $BA$ is linear in $B$, averaging is exact.
+\item \textbf{FedEx-LoRA.} Factors are averaged as in FedIT, and the residual $R = \tfrac1k\sum_i sB_iA_i - s\Bbar\Abar$ is added to the frozen weight $W$. With $\eta{=}1$, $\mu{=}0$ this is exactly FedEx-LoRA~\cite{singhal2025fedex}. Under Nesterov, the outer step is applied to the factors and $\eta R$ is added to $W$ without momentum; this extension is ours.
+\item \textbf{Dense merge.} Each round, all workers start from fresh adapters with a shared random $A$ and $B{=}0$, and a fresh AdamW state. The server averages the dense updates exactly, $\Delta_W = -\tfrac1k\sum_i sB_iA_i$, applies the outer optimizer to $W$ itself (with a dense momentum buffer) and merges the result. The uplink is low-rank; the downlink is dense, or the rank-$r_d$ singular value decomposition (SVD) truncation of the update with error feedback when $r_d$ is set.
+\end{itemize}
+FFA-LoRA and the dense merge both discard optimization state that FedIT and FedEx-LoRA keep: FFA-LoRA never trains $A$, and the dense merge restarts its adapters and inner-optimizer state every round. This distinction turns out to matter (Section~\ref{sec:results}).
+
+\subsection{Aggregation error}
+For FedIT we measure how inexact factor averaging is in each round, relative to the size of that round's exact update:
+\begin{equation}
+\varepsilon^{(t)} = \frac{\bigl\| s\Bbar\Abar - \tfrac1k\sum_i sB_iA_i \bigr\|_F}{\bigl\|\tfrac1k\sum_i sB_iA_i - sB^{(t-1)}A^{(t-1)}\bigr\|_F},
+\end{equation}
+with norms taken over all adapted layers jointly, and report its mean over rounds.
+
+%=====================================================================
+\section{Experimental Setup}
+\label{sec:setup}
+%=====================================================================
+\subsection{Models and tasks}
+We fine-tune GPT-2 small (124M parameters)~\cite{radford2019gpt2} for all experiments and SmolLM2-360M~\cite{allal2025smollm2} as a scale check, using Hugging Face Transformers~\cite{wolf2020transformers} and PyTorch~\cite{paszke2019pytorch}. LoRA (rank 16, $\alpha{=}32$) is applied to the attention and multilayer perceptron (MLP) projections (2.36M trainable parameters for GPT-2).
+
+\textbf{Dolly-15k}~\cite{conover2023dolly} is an instruction-tuning set with eight task categories. We hold out fixed validation and test sets of 1000 examples each (12.5k training examples) and measure the per-token loss on response tokens. Its categories give a \emph{natural} non-i.i.d.\ split: with four workers, each receives one to three whole categories (the split used by FedIT~\cite{zhang2024fedit}).
+
+\textbf{AG News}~\cite{zhang2015agnews} is four-way topic classification, cast as text completion (``\ldots Topic: Sports''). We train on a fixed 40k-example subset and hold out 1000 validation and 1000 test examples from the official test split. We report the loss on the label tokens and accuracy (the label with the highest likelihood). Non-i.i.d.\ splits draw each label's share per worker from a Dirichlet($\alpha$) distribution~\cite{hsu2019fedavgm}; the split is redrawn until every worker holds at least 10\% of an equal share. With $\alpha{=}0.1$ the four workers hold between one and four of the four labels.
+
+\subsection{Training}
+Table~\ref{tab:hparams} lists all hyperparameters. Each worker takes 1000 AdamW steps; with $k{=}4$ and $H{=}50$ this gives 20 communication rounds. Workers are simulated sequentially on one GPU, so we report communication volume, not wall-clock time. The \emph{every-step sync} reference trains one LoRA model with batch $k$ times the per-worker batch for the same number of steps, which is equivalent to data-parallel training that communicates every step; the \emph{single worker} reference trains one model with the per-worker batch and no communication. We also run DiLoCo with full fine-tuning (no LoRA).
+
+\begin{table}[t]
+\centering
+\caption{Hyperparameters. The inner learning rate was chosen on the every-step-sync baseline in a pilot; Nesterov's outer learning rate was tuned per setting and rule on validation loss.}
+\label{tab:hparams}
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Inner optimizer & AdamW, $\beta{=}(0.9, 0.999)$, no weight decay\\
+Inner learning rate & $3\!\times\!10^{-4}$ (Dolly), $10^{-3}$ (AG News)\\
+Schedule & 50-step warm-up, cosine to 10\%\\
+Gradient clipping & 1.0\\
+Steps per worker & 1000\\
+Batch per worker & 4 (Dolly), 16 (AG News)\\
+Sequence length & 512 (Dolly), 256 (AG News)\\
+Workers $k$ / interval $H$ & 4 / 50 (varied in Sec.~\ref{sec:mechanism})\\
+LoRA & $r{=}16$, $\alpha{=}32$, dropout 0\\
+Outer: averaging & $\eta{=}1$, $\mu{=}0$\\
+Outer: Nesterov & $\mu{=}0.9$, $\eta \in \{0.5, 0.7, 1.0\}$\\
+Precision & bfloat16 compute, float32 weights\\
+Evaluation & every 100 steps on 500 val.\ examples\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Evaluation protocol}
+\label{sec:protocol}
+Pilot runs showed that Nesterov DiLoCo reaches its best validation loss on Dolly-15k earlier than plain averaging and then over-fits (Fig.~\ref{fig:curves}). Comparing final losses would therefore penalize a method for converging faster. We use early stopping: the checkpoint with the lowest validation loss is kept and scored on the held-out test set, which is never used for any choice. Test loss at this checkpoint is the primary metric; final-model test loss is recorded as a measure of over-fitting.
+
+Nesterov's outer learning rate was tuned on seed 0 over $\{0.5, 0.7, 1.0\}$ by validation loss, separately for every setting and rule, before seeds 1 and 2 were run. Plain averaging uses the standard $\eta{=}1$ and is therefore tuned less; we return to this in Section~\ref{sec:limitations}. The main comparison uses three seeds and reports the paired difference (Nesterov minus averaging) with a 95\% $t$-interval over seeds; the sweeps in Sections~\ref{sec:mechanism}--\ref{sec:scale} use two seeds and report mean $\pm$ standard error. Re-running identical configurations reproduced results to within about 0.001 in test loss, which bounds the run-to-run noise from non-deterministic GPU kernels.
+
+Three protocol choices were changed after the pilot and before any main result: the per-task inner learning rates, the Dolly-15k batch size (8 to 4 per worker, because a batch of 8 gave about 2.3 passes over each worker's data and over-fitting), and the adoption of early stopping with a separate test set. All 418 runs (about 80 GPU-hours) were run on a single NVIDIA GeForce RTX 3070 Ti with 8~GB of memory. LoRA runs used at most 7.4~GB; the full-fine-tuning runs exceeded the device memory and relied on the driver's fallback to system memory, which affects only their speed.
+
+%=====================================================================
+\section{Results}
+\label{sec:results}
+%=====================================================================
+\subsection{Main comparison}
+\label{sec:main}
+Table~\ref{tab:main} compares plain averaging and Nesterov for each rule at $k{=}4$, $H{=}50$, $r{=}16$; Table~\ref{tab:acc} gives the AG News accuracies.
+
+\begin{table*}[t]
+\centering
+\caption{Test loss at the early-stopping checkpoint (mean $\pm$ standard deviation over 3 seeds). $\eta$: tuned Nesterov outer learning rate. $\Delta$: paired difference Nesterov $-$ averaging with its 95\% confidence interval (CI, Student's $t$ over seeds); bold intervals exclude zero. Lower is better.}
+\label{tab:main}
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Setting / rule & Averaging & $\eta$ & Nesterov & $\Delta$ [95\% CI]\\
+\midrule
+% generated by make_figures.py (tab_main.tex)
+\multicolumn{5}{l}{\textit{Dolly-15k, i.i.d.}}\\
+\quad FedIT (factor averaging) & 2.6109 $\pm$ 0.0008 & 0.5 & 2.6108 $\pm$ 0.0009 & -0.0001 [-0.0044, +0.0042]\\
+\quad FedEx-LoRA & 2.6099 $\pm$ 0.0015 & 0.5 & 2.6106 $\pm$ 0.0017 & +0.0006 [-0.0043, +0.0056]\\
+\quad FFA-LoRA & 2.6416 $\pm$ 0.0001 & 1.0 & 2.6299 $\pm$ 0.0007 & \textbf{-0.0118 [-0.0136, -0.0100]}\\
+\quad Dense merge & 2.6377 $\pm$ 0.0008 & 0.5 & 2.6327 $\pm$ 0.0006 & \textbf{-0.0050 [-0.0082, -0.0018]}\\
+\quad \textit{Every-step sync (reference)} & 2.5932 $\pm$ 0.0004 & & & \\
+\quad \textit{Single worker (reference)} & 2.6201 $\pm$ 0.0002 & & & \\
+\midrule
+\multicolumn{5}{l}{\textit{Dolly-15k, by category}}\\
+\quad FedIT (factor averaging) & 2.6115 $\pm$ 0.0009 & 0.5 & 2.6084 $\pm$ 0.0019 & -0.0031 [-0.0083, +0.0022]\\
+\quad FedEx-LoRA & 2.6106 $\pm$ 0.0007 & 0.5 & 2.6090 $\pm$ 0.0017 & -0.0016 [-0.0071, +0.0039]\\
+\quad FFA-LoRA & 2.6430 $\pm$ 0.0009 & 0.7 & 2.6301 $\pm$ 0.0010 & \textbf{-0.0129 [-0.0151, -0.0107]}\\
+\quad Dense merge & 2.6360 $\pm$ 0.0006 & 0.5 & 2.6306 $\pm$ 0.0012 & \textbf{-0.0054 [-0.0072, -0.0037]}\\
+\quad \textit{Every-step sync (reference)} & 2.5932 $\pm$ 0.0004 & & & \\
+\quad \textit{Single worker (reference)} & 2.6201 $\pm$ 0.0002 & & & \\
+\midrule
+\multicolumn{5}{l}{\textit{AG News, i.i.d.}}\\
+\quad FedIT (factor averaging) & 0.0920 $\pm$ 0.0011 & 0.5 & 0.0921 $\pm$ 0.0030 & +0.0002 [-0.0067, +0.0070]\\
+\quad FedEx-LoRA & 0.0917 $\pm$ 0.0007 & 0.5 & 0.0930 $\pm$ 0.0024 & +0.0013 [-0.0035, +0.0061]\\
+\quad FFA-LoRA & 0.0995 $\pm$ 0.0034 & 0.7 & 0.0896 $\pm$ 0.0017 & \textbf{-0.0098 [-0.0162, -0.0035]}\\
+\quad Dense merge & 0.1004 $\pm$ 0.0030 & 0.5 & 0.0919 $\pm$ 0.0001 & \textbf{-0.0086 [-0.0157, -0.0014]}\\
+\quad \textit{Every-step sync (reference)} & 0.0849 $\pm$ 0.0013 & & & \\
+\quad \textit{Single worker (reference)} & 0.0961 $\pm$ 0.0010 & & & \\
+\midrule
+\multicolumn{5}{l}{\textit{AG News, Dirichlet $\alpha{=}0.1$}}\\
+\quad FedIT (factor averaging) & 0.1572 $\pm$ 0.0161 & 0.5 & 0.1482 $\pm$ 0.0150 & -0.0090 [-0.0748, +0.0568]\\
+\quad FedEx-LoRA & 0.1678 $\pm$ 0.0099 & 0.7 & 0.1736 $\pm$ 0.0340 & +0.0058 [-0.0944, +0.1061]\\
+\quad FFA-LoRA & 0.1668 $\pm$ 0.0071 & 0.5 & 0.1474 $\pm$ 0.0102 & \textbf{-0.0194 [-0.0387, -0.0002]}\\
+\quad Dense merge & 0.2027 $\pm$ 0.0193 & 0.5 & 0.1866 $\pm$ 0.0155 & -0.0161 [-0.0721, +0.0398]\\
+\quad \textit{Every-step sync (reference)} & 0.0849 $\pm$ 0.0013 & & & \\
+\quad \textit{Single worker (reference)} & 0.0961 $\pm$ 0.0010 & & & \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table}[t]
+\centering
+\caption{AG News test accuracy (\%) at the early-stopping checkpoint, mean $\pm$ standard deviation over 3 seeds. Dir.: Dirichlet split.}
+\label{tab:acc}
+\small
+\setlength{\tabcolsep}{3pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}llcc@{}}
+\toprule
+Setting & Rule & Averaging & Nesterov\\
+\midrule
+% generated by make_figures.py (tab_acc.tex)
+AG News, i.i.d. & FedIT (factor averaging) & 91.8 $\pm$ 0.2 & 91.3 $\pm$ 0.3\\
+ & FedEx-LoRA & 92.0 $\pm$ 0.4 & 91.6 $\pm$ 0.3\\
+ & FFA-LoRA & 90.8 $\pm$ 0.6 & 92.0 $\pm$ 0.1\\
+ & Dense merge & 91.3 $\pm$ 0.2 & 92.0 $\pm$ 0.1\\
+ & \textit{Every-step sync} & 92.7 $\pm$ 0.3 & \\
+ & \textit{Single worker} & 91.3 $\pm$ 0.3 & \\
+\midrule
+AG News, Dir. $\alpha{=}0.1$ & FedIT (factor averaging) & 85.9 $\pm$ 2.2 & 87.7 $\pm$ 1.5\\
+ & FedEx-LoRA & 84.5 $\pm$ 1.0 & 84.4 $\pm$ 4.6\\
+ & FFA-LoRA & 84.8 $\pm$ 0.7 & 87.2 $\pm$ 0.8\\
+ & Dense merge & 82.9 $\pm$ 0.6 & 84.6 $\pm$ 0.6\\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Three observations stand out. First, \textbf{outer momentum helps only the rules that discard optimization state.} For FFA-LoRA it lowers test loss in all four settings (by 0.010--0.019), and for the dense merge in three of four (by 0.005--0.009); the Dirichlet setting for the merge points the same way but its interval includes zero. On AG News i.i.d., these gains raise FFA-LoRA's accuracy from 90.8\% to 92.0\% and the merge's from 91.3\% to 92.0\%. For FedIT and FedEx-LoRA no difference is significant in any setting, and the point estimates are within $\pm0.009$.
+
+Second, \textbf{momentum compensates for the handicap but rarely removes it.} The best rules on Dolly-15k remain factor averaging and FedEx-LoRA (2.608--2.612), with or without momentum; FFA-LoRA and the merge reach only 2.630--2.633 even with Nesterov. On AG News, by contrast, FFA-LoRA with Nesterov is the best or tied-best rule in both settings (0.090 i.i.d., 0.147 Dirichlet) while communicating only the $B$ factors.
+
+Third, \textbf{DiLoCo-LoRA recovers only part of the benefit of collaboration at $H{=}50$.} On Dolly-15k i.i.d., the best rule closes about 38\% of the gap between a single worker (2.620) and every-step sync (2.593); on AG News i.i.d.\ about 58\% (single worker 0.096, sync 0.085, FFA-LoRA with Nesterov 0.090). Strong label skew hurts every rule substantially (test loss 0.147--0.203 against 0.085 for sync), and its results vary more between seeds.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_curves.pdf}
+\caption{Validation loss of FedIT on Dolly-15k (i.i.d., seed 0, $H{=}50$). Nesterov reaches its minimum (dot) earlier than plain averaging and then over-fits, more so with $\eta{=}1.0$. Comparing final losses would penalize faster convergence; we therefore report test loss at the best-validation checkpoint.}
+\label{fig:curves}
+\end{figure}
+
+\subsection{What governs the effect of momentum}
+\label{sec:mechanism}
+The main comparison fixes $H{=}50$. Varying the synchronization interval, the rank and the number of workers one at a time, on the two non-i.i.d.\ settings, explains the pattern above.
+
+\textbf{Synchronization interval.} Fig.~\ref{fig:interval} shows the effect of Nesterov as a function of $H$. On Dolly-15k the effect is monotone for all three rules: momentum helps most when workers synchronize often ($H{=}10$: $-0.016$ for FedIT, $-0.029$ for FFA-LoRA, $-0.021$ for the merge), its benefit shrinks as $H$ grows, and at $H{=}250$ it hurts every rule ($+0.025$ for FedIT). The core setting $H{=}50$ lies near FedIT's crossover point, which is why FedIT appeared unaffected in Table~\ref{tab:main}. On AG News with strong label skew the curves are noisier. Momentum helps FFA-LoRA up to $H{=}100$ and hurts every rule at $H{=}250$, but here it also hurts FedIT at $H{=}10$ and $H{=}25$ and has no clear effect on the merge at short intervals.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_interval.pdf}
+\caption{Effect of the Nesterov outer step (test loss with Nesterov minus with plain averaging; negative = momentum helps) as a function of the synchronization interval $H$, with $k{=}4$, $r{=}16$. Error bars: standard error over seeds (two seeds; three at $H{=}50$). Outer learning rates: FedIT 0.5, FFA-LoRA 0.7, merge 0.5 (AG News FFA-LoRA at $H{=}50$: 0.5, the tuned value).}
+\label{fig:interval}
+\end{figure*}
+
+\textbf{Rank and number of workers.} Fig.~\ref{fig:rankworkers} shows the same pattern along two other axes on Dolly-15k. At rank 4, momentum helps every rule (most strongly FFA-LoRA, $-0.025$); at rank 64 it hurts every rule ($+0.012$ to $+0.017$). With more workers, momentum helps FFA-LoRA and the merge more ($-0.019$ and $-0.012$ at $k{=}8$), whereas at $k{=}2$ it hurts FedIT and the merge.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_rank_workers.pdf}
+\caption{Effect of Nesterov on Dolly-15k (category split, $H{=}50$) as a function of LoRA rank (left, $\alpha{=}2r$) and number of workers (right). Error bars: standard error over seeds.}
+\label{fig:rankworkers}
+\end{figure*}
+
+\textbf{A single explanation.} All of these results are consistent with one account: \emph{outer momentum helps when each round's averaged update is small relative to the progress available, and overshoots when each round already moves far.} Few local steps ($H$ small), few trainable directions (low rank, or frozen $A$), a restarted inner optimizer (the merge), and averaging over many diverse workers (large $k$) all make each round's update small, and in each case momentum helps. Many local steps and high rank make each round's update large, and momentum hurts, consistent with the accelerated over-fitting in Fig.~\ref{fig:curves}. This view also reconciles the pre-training success of DiLoCo with negative fine-tuning results~\cite{acker2025nanochat,shen2025pfedgpt}: pre-training has abundant data and remains far from over-fitting, whereas fine-tuning from a strong starting point needs only small total change.
+
+\subsection{Exact versus inexact aggregation}
+\label{sec:exact}
+Factor averaging is measurably inexact. Its error relative to each round's update (Fig.~\ref{fig:aggerr}) grows with the synchronization interval from 3\% to 16\% on Dolly-15k and from 14\% to 32\% under Dirichlet label skew. Nevertheless, FedIT and the exact FedEx-LoRA differ by less than their seed-to-seed variation in every setting of Table~\ref{tab:main}, under both outer optimizers (at most 0.001 on Dolly-15k and AG News i.i.d.; up to 0.025 under Dirichlet skew, where the standard deviation across seeds reaches 0.034), and exactness does not predict where momentum helps: FedEx-LoRA behaves like FedIT, not like the other exact rules. In our setting the rules split by whether they keep optimization state, not by whether they aggregate exactly. We note that FedEx-LoRA pays for exactness with a dense downlink about 37 times larger than FedIT's (Table~\ref{tab:comm}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_agg_error.pdf}
+\caption{Factor-averaging error of FedIT (plain averaging), relative to the norm of each round's exact update and averaged over rounds, as a function of the synchronization interval.}
+\label{fig:aggerr}
+\end{figure}
+
+\subsection{Degree of heterogeneity}
+\label{sec:noniid}
+On AG News we varied the Dirichlet concentration over $\alpha \in \{0.05, 0.1, 0.3, 1.0\}$ (two seeds; three at $\alpha{=}0.1$). Momentum helped FFA-LoRA at every $\alpha$ (by 0.006--0.019 in test loss). For FedIT and the merge the effect was small (at most 0.009) and changed sign between levels of heterogeneity. Stronger heterogeneity mainly raised the loss and the seed-to-seed variance of every rule.
+
+\subsection{Communication}
+\label{sec:comm}
+Table~\ref{tab:comm} lists the communication of each rule at the core setting and Fig.~\ref{fig:comm} relates it to quality. FedIT exchanges 4.7~MB per worker per round in each direction (in bfloat16 (bf16) precision, 2 bytes per value), 94~MB over the whole run, against 4.7~GB for every-step sync and 5.0~GB for full-model DiLoCo. FFA-LoRA halves the per-round volume. FedEx-LoRA and the dense merge keep FedIT's uplink but broadcast a dense update of about 170~MB per round.
+
+The best quality--communication trade-off on Dolly-15k is FedIT with Nesterov at $H{=}10$: its test loss ($2.592 \pm 0.001$, two seeds) matches every-step sync ($2.593 \pm 0.000$) with 944~MB of total communication per worker, ten times less than sync's 9.4~GB. Plain averaging at the same $H$ reaches only 2.609.
+
+\begin{table}[t]
+\centering
+\caption{Communication per worker at the core setting (GPT-2, $k{=}4$, $H{=}50$, 20 rounds; bf16, 2 bytes per value). Sync communicates at each of its 1000 steps.}
+\label{tab:comm}
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+& Trained & \multicolumn{2}{c}{Per round (MB)} & \multicolumn{2}{c}{Total (MB)}\\
+Rule & params (M) & up & down & up & down\\
+\midrule
+% generated by make_figures.py (tab_comm.tex)
+FedIT & 2.36 & 4.72 & 4.72 & 94 & 94\\
+FFA-LoRA & 1.33 & 2.65 & 2.65 & 53 & 53\\
+FedEx-LoRA & 2.36 & 4.72 & 174.59 & 94 & 3,492\\
+Dense merge & 2.36 & 4.72 & 169.87 & 94 & 3,397\\
+Full fine-tuning & 124.44 & 248.88 & 248.88 & 4,978 & 4,978\\
+\textit{Every-step sync} & 2.36 & 4.72 & 4.72 & 4,719 & 4,719\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_comm.pdf}
+\caption{Test loss versus total communication per worker on Dolly-15k (category split, mean over seeds). $H{=}50$ unless stated; $r_d$ = rank of the truncated merge downlink. The dotted line is a single worker without communication.}
+\label{fig:comm}
+\end{figure*}
+
+\textbf{Compressing the merge downlink.} Table~\ref{tab:downlink} truncates the dense update broadcast by the merge to rank $r_d$ with error feedback. On Dolly-15k, rank 64 is indistinguishable from the dense broadcast at one ninth of its volume (377~MB against 3.4~GB), and rank 16 costs 0.007 in test loss. On AG News with label skew all truncation levels lie within the large seed variation of this setting.
+
+\begin{table}[t]
+\centering
+\caption{Dense merge with Nesterov ($\eta{=}0.5$): test loss when the broadcast update is truncated to rank $r_d$ (error feedback). Down: total downlink per worker.}
+\label{tab:downlink}
+\small
+\setlength{\tabcolsep}{3pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lcrcc@{}}
+\toprule
+Setting & $r_d$ & Down (MB) & Test loss & Seeds\\
+\midrule
+% generated by make_figures.py (tab_downlink.tex)
+Dolly-15k, by category & dense & 3,397 & 2.6306 $\pm$ 0.0012 & 3\\
+ & 256 & 1,510 & 2.6302 $\pm$ 0.0014 & 2\\
+ & 64 & 377 & 2.6313 $\pm$ 0.0008 & 2\\
+ & 16 & 94 & 2.6377 $\pm$ 0.0012 & 2\\
+\midrule
+AG News, Dirichlet $\alpha{=}0.1$ & dense & 3,397 & 0.1866 $\pm$ 0.0155 & 3\\
+ & 256 & 1,510 & 0.1910 $\pm$ 0.0060 & 2\\
+ & 64 & 377 & 0.2036 $\pm$ 0.0150 & 2\\
+ & 16 & 94 & 0.1961 $\pm$ 0.0040 & 2\\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Larger model and full fine-tuning}
+\label{sec:scale}
+Table~\ref{tab:scalefull} reports SmolLM2-360M on Dolly-15k and DiLoCo with full fine-tuning of GPT-2.
+
+\begin{table}[t]
+\centering
+\caption{Test loss with plain averaging and with Nesterov for SmolLM2-360M (Dolly-15k, category split, 2 seeds) and for full-parameter DiLoCo on GPT-2 ($\eta{=}0.7$, 3 seeds).}
+\label{tab:scalefull}
+\small
+\setlength{\tabcolsep}{2.5pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}llcc@{}}
+\toprule
+Model & Rule / setting & Averaging & Nesterov\\
+\midrule
+% generated by make_figures.py (tab_scale_full.tex)
+SmolLM2-360M & FedIT (factor averaging) & 1.9460 $\pm$ 0.0000 & 1.9476 $\pm$ 0.0011\\
+SmolLM2-360M & FFA-LoRA & 1.9590 $\pm$ 0.0001 & 1.9572 $\pm$ 0.0010\\
+SmolLM2-360M & Dense merge & 1.9562 $\pm$ 0.0003 & 1.9571 $\pm$ 0.0003\\
+SmolLM2-360M & \textit{Every-step sync} & 1.9401 $\pm$ 0.0001 & \\ \midrule
+GPT-2, full fine-tuning & Dolly-15k, i.i.d. & 2.5892 $\pm$ 0.0002 & 2.6432 $\pm$ 0.0038\\
+GPT-2, full fine-tuning & Dolly-15k, by category & 2.5920 $\pm$ 0.0009 & 2.6447 $\pm$ 0.0021\\
+GPT-2, full fine-tuning & AG News, i.i.d. & 0.0988 $\pm$ 0.0010 & 0.0942 $\pm$ 0.0063\\
+GPT-2, full fine-tuning & AG News, Dirichlet $\alpha{=}0.1$ & 0.1960 $\pm$ 0.0142 & 0.1495 $\pm$ 0.0121\\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\textbf{Scale.} On SmolLM2-360M the outer optimizer has no effect: every difference between Nesterov and averaging is at most 0.002, for all three rules. DiLoCo-LoRA is also much closer to every-step sync (FedIT 1.946 against 1.940) than on GPT-2. The stronger pre-trained model needs less change during fine-tuning, which by the account in Section~\ref{sec:mechanism} leaves little room for momentum to help or hurt. The effects we report are therefore specific to the regime where fine-tuning makes substantial progress, and may be smaller for larger models.
+
+\textbf{Full fine-tuning.} With all parameters trained, plain-averaging DiLoCo achieves the best Dolly-15k results in our study (2.589 i.i.d., 2.592 by category, on par with every-step LoRA sync) but at 53 times FedIT's communication. Nesterov hurts it badly on Dolly-15k ($+0.054$), in line with the fine-tuning result of Acker et al.~\cite{acker2025nanochat}, while on AG News with label skew it helps (0.196 to 0.150). Full-parameter rounds make large steps, the regime in which our account predicts momentum to overshoot on a task that over-fits readily.
+
+%=====================================================================
+\section{Discussion}
+\label{sec:discussion}
+%=====================================================================
+\textbf{Practical recommendations.} For LoRA fine-tuning with infrequent synchronization: (i) Factor averaging (FedIT) with plain averaging is a strong, cheap default; more elaborate exact aggregation did not help in our setting. (ii) Use Nesterov outer steps when rounds are short or constrained (small $H$, low rank, many workers, or frozen-$A$/restarted adapters), and keep its learning rate moderate ($\eta{=}0.5$ was selected in 11 of 16 settings, $\eta{=}1.0$ in only one). (iii) If communication is the binding constraint, FFA-LoRA with Nesterov halves the volume and was the best rule on AG News. (iv) Evaluate with early stopping; momentum changes \emph{when} a fine-tuning run should be stopped.
+
+\textbf{Relation to prior findings.} Our results reconcile two apparently conflicting observations: outer momentum is essential for DiLoCo pre-training~\cite{douillard2023diloco,charles2025scaling}, yet server momentum has underperformed in federated LoRA benchmarks~\cite{shen2025pfedgpt} and DiLoCo has hurt downstream fine-tuning~\cite{acker2025nanochat}. Whether momentum helps depends on how much progress each round makes relative to what the task allows. The interaction of momentum with inexact aggregation, which we expected to matter, did not.
+
+%=====================================================================
+\section{Limitations}
+\label{sec:limitations}
+%=====================================================================
+Our models are small (124M and 360M parameters), and the effect of the outer optimizer vanished at the larger size; conclusions may not transfer to billion-parameter models. Workers were simulated sequentially on one GPU, so we report communication volume and not wall-clock speed-ups on real networks. Quality is measured by test loss and, for AG News, accuracy; we do not evaluate generation quality on Dolly-15k. The main comparison uses three seeds and the sweeps two, so intervals are wide, and the AG News results under strong label skew vary considerably between seeds. Nesterov's outer learning rate was tuned over three values whereas plain averaging used the standard $\eta{=}1$; this favours Nesterov, which makes its null results for FedIT and FedEx-LoRA more, not less, conclusive. The FedEx-LoRA variant with momentum and the dense-merge rule are our own constructions. Finally, the fine-tuning budget was fixed at 1000 steps per worker; longer training would increase over-fitting and strengthen the role of early stopping.
+
+%=====================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+%=====================================================================
+We studied whether DiLoCo's outer Nesterov step helps LoRA fine-tuning with infrequent communication, across four aggregation rules, two tasks, two data distributions and two model sizes. Momentum is not a universal improvement. It helps when each communication round makes little progress (short synchronization intervals, low rank, many workers, or rules that discard optimization state) and hurts when rounds already make large steps. Whether the LoRA factors are aggregated exactly did not matter. With frequent synchronization, factor averaging with Nesterov matched data-parallel training at a tenth of its communication. Future work should test these regularities at larger model scales, on real networks, and with generation-quality evaluation.
+
+%=====================================================================
+\section*{Code and Data Availability}
+\label{sec:availability}
+%=====================================================================
+The implementation, all configuration files, the per-run summaries (JSON files) and learning curves of all 418 runs, and the scripts that produce every table and figure are available at \url{https://github.com/Gyakobo/diloco-lora} and archived at Zenodo (digital object identifier (DOI): [ZENODO DOI]). Dolly-15k and AG News are publicly available datasets.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\begin{IEEEbiography}[{\includegraphics[width=1in,height=1.25in,clip,keepaspectratio]{figures/photo.jpg}}]{Andrew Gyakobo}
+received the B.S. degree in computer science from the New Jersey Institute of Technology (NJIT), Newark, NJ, USA. His research interests include communication-efficient distributed training and parameter-efficient fine-tuning of language models.
+\end{IEEEbiography}
+
+\EOD
+\end{document}

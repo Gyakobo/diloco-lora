@@ -8,3 +8,7 @@ venv/
 env/
 *:Zone.Identifier
 *:Zone.Identifier
+*.patch
+autopush.log
+paper/tab_*.tex
+paper/numbers.json

@@ -24,11 +24,30 @@ Outer optimizer: `--outer_lr 1 --outer_momentum 0` is plain averaging (FedAvg);
 Setup: GPT-2 small (124M) and SmolLM2-360M, Dolly-15k (natural non-i.i.d. split by category)
 and AG News (label-skewed Dirichlet split), up to 8 workers simulated on one RTX 3070 Ti (8 GB).
 
+## Paper and results
+
+- `paper/` - LaTeX sources (IEEE Access) of *When Does Outer Momentum Help Low-Communication
+  LoRA Fine-Tuning? An Empirical Study of DiLoCo with Low-Rank Adapters*.
+- `results/` - one `.json` summary (config, test metrics at the best-validation checkpoint,
+  communication) and one `.csv` learning curve per run, for all 418 runs. `results/pilot/` holds
+  the pilot runs that fixed the protocol.
+- `logs/` - sweep logs.
+
+Every table and figure in the paper is regenerated from `results/` without a GPU:
+
+```bash
+python paper/make_figures.py results     # figures -> paper/figures/, tables -> paper/tab_*.tex
+python aggregate.py --paired             # Nesterov vs averaging, paired over seeds
+```
+
+Primary metric: test loss at the checkpoint with the lowest validation loss (early stopping).
+Validation is used for every choice (checkpoint, outer learning rate); test never is.
+
 ## Quick start
 
 ```bash
 pip install -r requirements.txt
-python -m pytest tests/ -v            # 32 correctness checks, CPU only, ~20 s
+python -m pytest tests/ -v            # 38 correctness checks, CPU only
 python train.py --task dolly --agg fedit --k 4 --H 50 --batch_size 8 --micro_batch 4
 ```
 
@@ -56,6 +75,9 @@ where they stopped.
 * `fedit`'s measured aggregation error is 0 for one worker and > 0 for several
 * the manual Nesterov step used by `merge` equals `torch.optim.SGD`
 * a full-rank truncated downlink equals the dense one
+
+## Citation
+See `CITATION.cff`. Archived on Zenodo: DOI [ZENODO DOI].
 
 ## License
 MIT
