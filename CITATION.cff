@@ -7,6 +7,7 @@ authors:
     affiliation: Independent Researcher
 version: 1.0.0
 date-released: 2026-11-26
+doi: 10.5281/zenodo.24652213
 license: MIT
 repository-code: "https://github.com/Gyakobo/diloco-lora"
 keywords: [DiLoCo, LoRA, federated learning, communication-efficient training, momentum, fine-tuning]

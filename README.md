@@ -2,6 +2,8 @@
 
 Author: [Andrew Gyakobo](https://github.com/Gyakobo)
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24652213.svg)](https://doi.org/10.5281/zenodo.24652213)
+
 Does DiLoCo's outer optimizer (SGD with Nesterov momentum on the averaged pseudo-gradient)
 still help when workers only fine-tune **LoRA adapters**, and does the answer depend on
 whether averaging the adapters is **exact**?
@@ -77,7 +79,7 @@ where they stopped.
 * a full-rank truncated downlink equals the dense one
 
 ## Citation
-See `CITATION.cff`. Archived on Zenodo: DOI [ZENODO DOI].
+See `CITATION.cff`. Archived on Zenodo: [10.5281/zenodo.24652213](https://doi.org/10.5281/zenodo.24652213).
 
 ## License
 MIT
