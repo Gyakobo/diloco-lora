@@ -8,6 +8,9 @@
 \usepackage{url}
 \usepackage[hidelinks]{hyperref}
 
+% the IEEE Access class reads \xfigwd when formatting captions; it is only set by its
+% \Figure macro, so define it for the full-width figures, which use figure*
+\gdef\xfigwd{0pt}
 \newcommand{\Bbar}{\bar{B}}
 \newcommand{\Abar}{\bar{A}}
 
@@ -82,10 +85,10 @@ Let $\theta^{(t)}$ be the global parameters after round $t$. Each of $k$ workers
 \Delta^{(t)} = \theta^{(t-1)} - \frac1k\sum_{i=1}^{k}\theta_i^{(t)}
 \end{equation}
 and applies the outer optimizer. With Nesterov momentum $\mu$ and outer learning rate $\eta$,
-\begin{equation}
-m^{(t)} = \mu\, m^{(t-1)} + \Delta^{(t)}, \qquad
-\theta^{(t)} = \theta^{(t-1)} - \eta\,\bigl(\Delta^{(t)} + \mu\, m^{(t)}\bigr).
-\end{equation}
+\begin{align}
+m^{(t)} &= \mu\, m^{(t-1)} + \Delta^{(t)},\\
+\theta^{(t)} &= \theta^{(t-1)} - \eta\,\bigl(\Delta^{(t)} + \mu\, m^{(t)}\bigr).
+\end{align}
 Plain averaging (FedAvg) is the special case $\eta{=}1$, $\mu{=}0$. DiLoCo uses $\mu{=}0.9$ and $\eta{=}0.7$~\cite{douillard2023diloco}.
 
 \subsection{LoRA}
@@ -127,6 +130,7 @@ Table~\ref{tab:hparams} lists all hyperparameters. Each worker takes 1000 AdamW 
 \caption{Hyperparameters. The inner learning rate was chosen on the every-step-sync baseline in a pilot; Nesterov's outer learning rate was tuned per setting and rule on validation loss.}
 \label{tab:hparams}
 \small
+\resizebox{\columnwidth}{!}{%
 \begin{tabular}{@{}ll@{}}
 \toprule
 Inner optimizer & AdamW, $\beta{=}(0.9, 0.999)$, no weight decay\\
@@ -143,7 +147,7 @@ Outer: Nesterov & $\mu{=}0.9$, $\eta \in \{0.5, 0.7, 1.0\}$\\
 Precision & bfloat16 compute, float32 weights\\
 Evaluation & every 100 steps on 500 val.\ examples\\
 \bottomrule
-\end{tabular}
+\end{tabular}}
 \end{table}
 
 \subsection{Evaluation protocol}
@@ -240,12 +244,8 @@ Second, \textbf{momentum compensates for the handicap but rarely removes it.} Th
 
 Third, \textbf{DiLoCo-LoRA recovers only part of the benefit of collaboration at $H{=}50$.} On Dolly-15k i.i.d., the best rule closes about 38\% of the gap between a single worker (2.620) and every-step sync (2.593); on AG News i.i.d.\ about 58\% (single worker 0.096, sync 0.085, FFA-LoRA with Nesterov 0.090). Strong label skew hurts every rule substantially (test loss 0.147--0.203 against 0.085 for sync), and its results vary more between seeds.
 
-\begin{figure}[t]
-\centering
-\includegraphics[width=\columnwidth]{figures/fig_curves.pdf}
-\caption{Validation loss of FedIT on Dolly-15k (i.i.d., seed 0, $H{=}50$). Nesterov reaches its minimum (dot) earlier than plain averaging and then over-fits, more so with $\eta{=}1.0$. Comparing final losses would penalize faster convergence; we therefore report test loss at the best-validation checkpoint.}
-\label{fig:curves}
-\end{figure}
+\Figure[t!](topskip=0pt, botskip=0pt, midskip=0pt)[width=\columnwidth]{figures/fig_curves.pdf}
+{Validation loss of FedIT on Dolly-15k (i.i.d., seed 0, $H{=}50$). Nesterov reaches its minimum (dot) earlier than plain averaging and then over-fits, more so with $\eta{=}1.0$. Comparing final losses would penalize faster convergence; we therefore report test loss at the best-validation checkpoint.\label{fig:curves}}
 
 \subsection{What governs the effect of momentum}
 \label{sec:mechanism}
@@ -253,7 +253,7 @@ The main comparison fixes $H{=}50$. Varying the synchronization interval, the ra
 
 \textbf{Synchronization interval.} Fig.~\ref{fig:interval} shows the effect of Nesterov as a function of $H$. On Dolly-15k the effect is monotone for all three rules: momentum helps most when workers synchronize often ($H{=}10$: $-0.016$ for FedIT, $-0.029$ for FFA-LoRA, $-0.021$ for the merge), its benefit shrinks as $H$ grows, and at $H{=}250$ it hurts every rule ($+0.025$ for FedIT). The core setting $H{=}50$ lies near FedIT's crossover point, which is why FedIT appeared unaffected in Table~\ref{tab:main}. On AG News with strong label skew the curves are noisier. Momentum helps FFA-LoRA up to $H{=}100$ and hurts every rule at $H{=}250$, but here it also hurts FedIT at $H{=}10$ and $H{=}25$ and has no clear effect on the merge at short intervals.
 
-\begin{figure*}[t]
+\begin{figure*}[t!]
 \centering
 \includegraphics[width=\textwidth]{figures/fig_interval.pdf}
 \caption{Effect of the Nesterov outer step (test loss with Nesterov minus with plain averaging; negative = momentum helps) as a function of the synchronization interval $H$, with $k{=}4$, $r{=}16$. Error bars: standard error over seeds (two seeds; three at $H{=}50$). Outer learning rates: FedIT 0.5, FFA-LoRA 0.7, merge 0.5 (AG News FFA-LoRA at $H{=}50$: 0.5, the tuned value).}
@@ -262,7 +262,7 @@ The main comparison fixes $H{=}50$. Varying the synchronization interval, the ra
 
 \textbf{Rank and number of workers.} Fig.~\ref{fig:rankworkers} shows the same pattern along two other axes on Dolly-15k. At rank 4, momentum helps every rule (most strongly FFA-LoRA, $-0.025$); at rank 64 it hurts every rule ($+0.012$ to $+0.017$). With more workers, momentum helps FFA-LoRA and the merge more ($-0.019$ and $-0.012$ at $k{=}8$), whereas at $k{=}2$ it hurts FedIT and the merge.
 
-\begin{figure*}[t]
+\begin{figure*}[t!]
 \centering
 \includegraphics[width=\textwidth]{figures/fig_rank_workers.pdf}
 \caption{Effect of Nesterov on Dolly-15k (category split, $H{=}50$) as a function of LoRA rank (left, $\alpha{=}2r$) and number of workers (right). Error bars: standard error over seeds.}
@@ -275,12 +275,8 @@ The main comparison fixes $H{=}50$. Varying the synchronization interval, the ra
 \label{sec:exact}
 Factor averaging is measurably inexact. Its error relative to each round's update (Fig.~\ref{fig:aggerr}) grows with the synchronization interval from 3\% to 16\% on Dolly-15k and from 14\% to 32\% under Dirichlet label skew. Nevertheless, FedIT and the exact FedEx-LoRA differ by less than their seed-to-seed variation in every setting of Table~\ref{tab:main}, under both outer optimizers (at most 0.001 on Dolly-15k and AG News i.i.d.; up to 0.025 under Dirichlet skew, where the standard deviation across seeds reaches 0.034), and exactness does not predict where momentum helps: FedEx-LoRA behaves like FedIT, not like the other exact rules. In our setting the rules split by whether they keep optimization state, not by whether they aggregate exactly. We note that FedEx-LoRA pays for exactness with a dense downlink about 37 times larger than FedIT's (Table~\ref{tab:comm}).
 
-\begin{figure}[t]
-\centering
-\includegraphics[width=\columnwidth]{figures/fig_agg_error.pdf}
-\caption{Factor-averaging error of FedIT (plain averaging), relative to the norm of each round's exact update and averaged over rounds, as a function of the synchronization interval.}
-\label{fig:aggerr}
-\end{figure}
+\Figure[t!](topskip=0pt, botskip=0pt, midskip=0pt)[width=\columnwidth]{figures/fig_agg_error.pdf}
+{Factor-averaging error of FedIT (plain averaging), relative to the norm of each round's exact update and averaged over rounds, as a function of the synchronization interval.\label{fig:aggerr}}
 
 \subsection{Degree of heterogeneity}
 \label{sec:noniid}
@@ -314,7 +310,7 @@ Full fine-tuning & 124.44 & 248.88 & 248.88 & 4,978 & 4,978\\
 \end{tabular}
 \end{table}
 
-\begin{figure*}[t]
+\begin{figure*}[t!]
 \centering
 \includegraphics[width=\textwidth]{figures/fig_comm.pdf}
 \caption{Test loss versus total communication per worker on Dolly-15k (category split, mean over seeds). $H{=}50$ unless stated; $r_d$ = rank of the truncated merge downlink. The dotted line is a single worker without communication.}
